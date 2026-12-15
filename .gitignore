@@ -1,0 +1,21 @@
+# OpenTofu / Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+
+# Terragrunt
+.terragrunt-cache/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets & OS
+.env
+.env.*
+.DS_Store

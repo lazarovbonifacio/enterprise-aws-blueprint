@@ -1,0 +1,52 @@
+name: CI - IaC & Security
+
+on:
+  pull_request:
+    paths:
+      - "live/**"
+      - ".github/workflows/ci-iac.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - "live/**"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-iac:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.13.10
+
+      - name: Setup Terragrunt
+        uses: gruntwork-io/terragrunt-action@v2
+        with:
+          tg_version: 1.1.6
+
+      - name: Check Terragrunt HCL formatting and syntax
+        working-directory: live
+        run: |
+          terragrunt hcl format --check
+          terragrunt hcl validate
+
+      - name: Run Trivy IaC & secret scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          skip-files: platform/policies/test-resources.yaml
+          skip-dirs: "**/.terragrunt-cache"
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+
+      - name: Validate Terragrunt stacks with community modules
+        working-directory: live
+        env:
+          TG_OFFLINE: "true"
+        run: terragrunt run --all --non-interactive -- validate

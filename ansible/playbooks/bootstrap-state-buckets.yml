@@ -1,0 +1,129 @@
+---
+# Playbook: bootstrap-state-buckets.yml
+# Description: Idempotently create and harden S3 remote state buckets matching live/root.hcl.
+# Requirements:
+#   - Ansible 2.14+
+#   - AWS CLI v2 (`aws`) configured with credentials for the management account (or Floci)
+#   - Target hosts: localhost
+# Variables:
+#   - state_bucket_prefix: Prefix matching live/root.hcl (default: enterprise-blueprint-tfstate)
+#   - state_aws_region: AWS region for state buckets (default: us-east-1)
+#   - state_accounts: List of blueprint accounts needing state buckets (default: all 6 accounts)
+#   - state_kms_key_id: Optional KMS Key ID/ARN for SSE-KMS; uses AES256 when empty (default: "")
+#   - state_noncurrent_retention_days: Days to retain noncurrent state versions (default: 90)
+#   - state_enforce_ownership_controls: Apply BucketOwnerEnforced ownership controls (default: true when not Floci)
+#   - state_enforce_lifecycle: Apply lifecycle retention policy for noncurrent versions (default: true when not Floci)
+#   - tg_floci: Target local Floci endpoint when true (default: false)
+#   - aws_endpoint_url: Custom S3 endpoint URL when tg_floci=true (default: AWS_ENDPOINT_URL or http://localhost:4566)
+# Usage:
+#   # Bootstrap all 6 remote state buckets in AWS management account
+#   ansible-playbook -i ansible/inventory/localhost.yml ansible/playbooks/bootstrap-state-buckets.yml
+#
+#   # Bootstrap with SSE-KMS encryption
+#   ansible-playbook -i ansible/inventory/localhost.yml ansible/playbooks/bootstrap-state-buckets.yml \
+#     -e state_kms_key_id=alias/opentofu-state
+#
+#   # Bootstrap against local Floci emulator
+#   eval "$(floci env)"
+#   ansible-playbook -i ansible/inventory/localhost.yml ansible/playbooks/bootstrap-state-buckets.yml \
+#     -e tg_floci=true
+
+- name: Bootstrap and harden OpenTofu S3 remote state buckets
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    state_bucket_prefix: "enterprise-blueprint-tfstate"
+    state_aws_region: "us-east-1"
+    state_accounts:
+      - management
+      - security
+      - shared-services
+      - network
+      - workload-dev
+      - workload-prod
+    state_kms_key_id: ""
+    state_noncurrent_retention_days: 90
+    tg_floci: false
+    aws_endpoint_url: "{{ lookup('ansible.builtin.env', 'AWS_ENDPOINT_URL') | default('http://localhost:4566', true) }}"
+    state_enforce_ownership_controls: "{{ not (tg_floci | bool) }}"
+    state_enforce_lifecycle: "{{ not (tg_floci | bool) }}"
+    aws_endpoint_args: "{{ ['--endpoint-url', aws_endpoint_url] if (tg_floci | bool) else [] }}"
+    state_bucket_tags:
+      ManagedBy: "Ansible"
+      Purpose: "OpenTofuRemoteState"
+      Blueprint: "enterprise-aws-blueprint"
+
+  pre_tasks:
+    - name: Validate input parameters for S3 remote state bootstrap
+      ansible.builtin.assert:
+        that:
+          - state_bucket_prefix is string and (state_bucket_prefix | length > 0)
+          - state_aws_region is string and (state_aws_region | length > 0)
+          - state_accounts is sequence and (state_accounts | length > 0)
+          - (state_noncurrent_retention_days | int) > 0
+        fail_msg: "Invalid S3 remote state bootstrap variables."
+      tags:
+        - always
+
+    - name: Verify AWS CLI binary is installed
+      ansible.builtin.command:
+        argv:
+          - which
+          - aws
+      changed_when: false
+      check_mode: false
+      tags:
+        - always
+
+    - name: Verify active AWS caller identity
+      ansible.builtin.command:
+        argv: "{{ ['aws', 'sts', 'get-caller-identity', '--output', 'json'] + aws_endpoint_args }}"
+      register: aws_caller_identity
+      changed_when: false
+      check_mode: false
+      no_log: true
+      tags:
+        - always
+
+  tasks:
+    - name: Ensure S3 remote state bucket exists and is hardened for each account
+      ansible.builtin.include_tasks:
+        file: ../tasks/ensure-s3-state-bucket.yml
+        apply:
+          tags:
+            - s3_state
+      loop: "{{ state_accounts }}"
+      loop_control:
+        loop_var: state_account_name
+      vars:
+        state_bucket_name: "{{ state_bucket_prefix }}-{{ state_account_name }}-{{ state_aws_region }}"
+      tags:
+        - s3_state
+
+  post_tasks:
+    - name: Verify all S3 remote state buckets are reachable
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'aws', 's3api', 'head-bucket',
+              '--bucket', state_bucket_prefix + '-' + item + '-' + state_aws_region,
+              '--region', state_aws_region
+            ] + aws_endpoint_args
+          }}
+      loop: "{{ state_accounts }}"
+      changed_when: false
+      when: not ansible_check_mode
+      tags:
+        - verify
+
+    - name: Display bootstrapped S3 remote state buckets summary
+      ansible.builtin.debug:
+        msg: >-
+          Verified {{ state_accounts | length }} S3 remote state bucket(s) in {{ state_aws_region }}
+          with prefix '{{ state_bucket_prefix }}' (encryption: {{ 'aws:kms' if (state_kms_key_id | length > 0) else 'AES256' }},
+          versioning: Enabled, public_access_block: Enabled, tls_only_policy: Enabled).
+      tags:
+        - verify

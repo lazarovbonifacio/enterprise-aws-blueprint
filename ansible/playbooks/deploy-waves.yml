@@ -1,0 +1,431 @@
+---
+# Wave-based Terragrunt orchestration playbook for enterprise-aws-blueprint.
+# Resolves cross-account AssumeRole cold-start desynchronization and EKS
+# cluster readiness before post-compute addons and Karpenter deployment.
+#
+# Usage examples:
+#   # Full local Floci apply (with local state)
+#   eval "$(floci env)"
+#   ansible-playbook -i ansible/inventory/localhost.yml ansible/playbooks/deploy-waves.yml \
+#     -e tg_floci=true -e tg_offline=true -e tg_auto_approve=true
+#
+#   # Plan or apply specific waves against AWS
+#   ansible-playbook -i ansible/inventory/localhost.yml ansible/playbooks/deploy-waves.yml \
+#     -e tg_action=apply --tags wave0,gate_accounts,wave1
+- name: Orchestrate Terragrunt infrastructure deployment in waves
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  vars:
+    repo_root: "{{ (playbook_dir + '/../..') | realpath }}"
+    live_dir: "{{ repo_root }}/live"
+    tg_action: "apply"
+    tg_auto_approve: false
+    aws_endpoint_url: "{{ lookup('ansible.builtin.env', 'AWS_ENDPOINT_URL') | default('', true) }}"
+    floci_endpoint_detected: "{{ (aws_endpoint_url is search('(localhost|127\\.0\\.0\\.1|floci)')) | bool }}"
+    tg_floci: "{{ (lookup('ansible.builtin.env', 'TG_FLOCI') | default(floci_endpoint_detected, true)) | bool }}"
+    tg_offline: "{{ (lookup('ansible.builtin.env', 'TG_OFFLINE') | default(false, true)) | bool }}"
+    tg_skip_assume_role: "{{ (lookup('ansible.builtin.env', 'TG_SKIP_ASSUME_ROLE') | default(false, true)) | bool }}"
+    assume_role_name: "{{ lookup('ansible.builtin.env', 'TG_ASSUME_ROLE_NAME') | default('OrganizationAccountAccessRole', true) }}"
+    assume_role_retries: 18
+    assume_role_delay: 10
+    eks_ready_retries: 30
+    eks_ready_delay: 15
+    member_accounts:
+      - security
+      - shared-services
+      - network
+      - workload-dev
+      - workload-prod
+    eks_clusters:
+      - account: workload-dev
+        cluster_name: eks-dev
+        region: us-east-1
+      - account: workload-prod
+        cluster_name: eks-prod
+        region: us-east-1
+    tg_env:
+      TG_FLOCI: "{{ tg_floci | bool | lower }}"
+      TG_OFFLINE: "{{ tg_offline | bool | lower }}"
+      TG_SKIP_ASSUME_ROLE: "{{ tg_skip_assume_role | bool | lower }}"
+      TG_ASSUME_ROLE_NAME: "{{ assume_role_name }}"
+    tg_action_args: >-
+      {{ ['apply', '-auto-approve'] if (tg_action == 'apply' and (tg_auto_approve | bool)) else [tg_action] }}
+
+  pre_tasks:
+    - name: Validate tg_action parameter
+      ansible.builtin.assert:
+        that:
+          - tg_action in ['plan', 'apply', 'validate']
+        fail_msg: "tg_action must be one of: plan, apply, validate."
+      tags:
+        - always
+
+    - name: Verify required CLI binaries are installed
+      ansible.builtin.command:
+        argv:
+          - which
+          - "{{ item }}"
+      loop:
+        - terragrunt
+        - tofu
+        - aws
+      changed_when: false
+      tags:
+        - always
+
+  tasks:
+    # ------------------------------------------------------------------
+    # Wave 0: AWS Organizations, OUs, Member Accounts, and SCPs
+    # ------------------------------------------------------------------
+    - name: "Wave 0 | Run Terragrunt init -reconfigure for live/org"
+      ansible.builtin.command:
+        argv:
+          - terragrunt
+          - --working-dir
+          - "{{ live_dir }}/org"
+          - run
+          - --all
+          - --non-interactive
+          - --
+          - init
+          - -reconfigure
+      environment: "{{ tg_env }}"
+      changed_when: false
+      when: tg_action == 'apply'
+      tags:
+        - wave0
+        - org
+
+    - name: "Wave 0 | Run Terragrunt {{ tg_action }} for live/org"
+      ansible.builtin.command:
+        argv: "{{ ['terragrunt', '--working-dir', live_dir + '/org', 'run', '--all', '--non-interactive', '--'] + tg_action_args }}"
+      environment: "{{ tg_env }}"
+      register: wave0_result
+      changed_when: tg_action == 'apply'
+      tags:
+        - wave0
+        - org
+
+    # ------------------------------------------------------------------
+    # Gate 0 -> 1: Resolve member account IDs and verify sts:AssumeRole
+    # ------------------------------------------------------------------
+    - name: "Gate 0->1 | Read member account IDs from live/org/accounts"
+      ansible.builtin.command:
+        argv:
+          - terragrunt
+          - --working-dir
+          - "{{ live_dir }}/org/accounts/{{ item }}"
+          - output
+          - -json
+          - id
+      environment: "{{ tg_env }}"
+      loop: "{{ member_accounts }}"
+      register: account_id_outputs
+      changed_when: false
+      when:
+        - tg_action == 'apply'
+        - not (tg_skip_assume_role | bool)
+      tags:
+        - gate_accounts
+        - wave1
+        - wave2
+        - wave3
+
+    - name: "Gate 0->1 | Build member account ID map"
+      ansible.builtin.set_fact:
+        member_account_ids: >-
+          {{
+            member_account_ids | default({}) | combine({
+              item.item: (
+                (item.stdout | from_json)[0]
+                if ((item.stdout | from_json) is sequence and (item.stdout | from_json) is not string)
+                else (item.stdout | from_json)
+              )
+            })
+          }}
+      loop: "{{ account_id_outputs.results | default([]) }}"
+      when:
+        - tg_action == 'apply'
+        - not (tg_skip_assume_role | bool)
+        - item.stdout is defined
+        - item.stdout | length > 0
+      tags:
+        - gate_accounts
+        - wave1
+        - wave2
+        - wave3
+
+    - name: "Gate 0->1 | Wait until sts:AssumeRole succeeds for each member account"
+      ansible.builtin.command:
+        argv:
+          - aws
+          - sts
+          - assume-role
+          - --role-arn
+          - "arn:aws:iam::{{ member_account_ids[item] }}:role/{{ assume_role_name }}"
+          - --role-session-name
+          - "ansible-wave-gate-{{ item }}"
+          - --duration-seconds
+          - "900"
+      loop: "{{ member_accounts }}"
+      register: assume_role_check
+      until: assume_role_check.rc == 0
+      retries: "{{ assume_role_retries }}"
+      delay: "{{ assume_role_delay }}"
+      changed_when: false
+      no_log: true
+      when:
+        - tg_action == 'apply'
+        - not (tg_skip_assume_role | bool)
+        - member_account_ids is defined
+        - item in member_account_ids
+      tags:
+        - gate_accounts
+        - wave1
+
+    # ------------------------------------------------------------------
+    # Wave 1: Shared Network (Transit Gateway, VPN) and Member VPCs
+    # ------------------------------------------------------------------
+    - name: "Wave 1 | Run Terragrunt init -reconfigure for VPCs, Transit Gateway, and VPN"
+      ansible.builtin.command:
+        argv:
+          - terragrunt
+          - --working-dir
+          - "{{ live_dir }}"
+          - run
+          - --all
+          - --non-interactive
+          - --filter
+          - ./accounts/*/vpc
+          - --filter
+          - ./accounts/network/transit-gateway
+          - --filter
+          - ./accounts/network/vpn
+          - --
+          - init
+          - -reconfigure
+      environment: "{{ tg_env }}"
+      changed_when: false
+      when: tg_action == 'apply'
+      tags:
+        - wave1
+        - network
+
+    - name: "Wave 1 | Run Terragrunt {{ tg_action }} for VPCs, Transit Gateway, and VPN"
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'terragrunt',
+              '--working-dir', live_dir,
+              'run', '--all', '--non-interactive',
+              '--filter', './accounts/*/vpc',
+              '--filter', './accounts/network/transit-gateway',
+              '--filter', './accounts/network/vpn',
+              '--'
+            ] + tg_action_args
+          }}
+      environment: "{{ tg_env }}"
+      register: wave1_result
+      changed_when: tg_action == 'apply'
+      tags:
+        - wave1
+        - network
+
+    # ------------------------------------------------------------------
+    # Wave 2: TGW Attachments and EKS Control Planes + System Nodes
+    # ------------------------------------------------------------------
+    - name: "Wave 2 | Run Terragrunt init -reconfigure for TGW attachments and EKS clusters"
+      ansible.builtin.command:
+        argv:
+          - terragrunt
+          - --working-dir
+          - "{{ live_dir }}"
+          - run
+          - --all
+          - --non-interactive
+          - --filter
+          - ./accounts/*/tgw-attachment
+          - --filter
+          - ./accounts/*/eks
+          - --
+          - init
+          - -reconfigure
+      environment: "{{ tg_env }}"
+      changed_when: false
+      when: tg_action == 'apply'
+      tags:
+        - wave2
+        - eks
+
+    - name: "Wave 2 | Run Terragrunt {{ tg_action }} for TGW attachments and EKS clusters"
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'terragrunt',
+              '--working-dir', live_dir,
+              'run', '--all', '--non-interactive',
+              '--filter', './accounts/*/tgw-attachment',
+              '--filter', './accounts/*/eks',
+              '--'
+            ] + tg_action_args
+          }}
+      environment: "{{ tg_env }}"
+      register: wave2_result
+      changed_when: tg_action == 'apply'
+      tags:
+        - wave2
+        - eks
+
+    # ------------------------------------------------------------------
+    # Gate 2 -> 3: Verify EKS clusters report ACTIVE before addons
+    # ------------------------------------------------------------------
+    - name: "Gate 2->3 | Assume workload member account role for EKS readiness check"
+      ansible.builtin.command:
+        argv:
+          - aws
+          - sts
+          - assume-role
+          - --role-arn
+          - "arn:aws:iam::{{ member_account_ids[item.account] }}:role/{{ assume_role_name }}"
+          - --role-session-name
+          - "ansible-eks-gate-{{ item.account }}"
+          - --duration-seconds
+          - "900"
+          - --output
+          - json
+      loop: "{{ eks_clusters }}"
+      register: eks_assumed_creds
+      changed_when: false
+      no_log: true
+      when:
+        - tg_action == 'apply'
+        - not (tg_skip_assume_role | bool)
+        - member_account_ids is defined
+        - item.account in member_account_ids
+      tags:
+        - gate_eks
+        - wave3
+
+    - name: "Gate 2->3 | Wait until EKS clusters reach ACTIVE status"
+      ansible.builtin.command:
+        argv:
+          - aws
+          - eks
+          - describe-cluster
+          - --name
+          - "{{ item.0.cluster_name }}"
+          - --region
+          - "{{ item.0.region }}"
+          - --query
+          - cluster.status
+          - --output
+          - text
+      environment: >-
+        {{
+          {
+            'AWS_ACCESS_KEY_ID': (item.1.stdout | from_json).Credentials.AccessKeyId,
+            'AWS_SECRET_ACCESS_KEY': (item.1.stdout | from_json).Credentials.SecretAccessKey,
+            'AWS_SESSION_TOKEN': (item.1.stdout | from_json).Credentials.SessionToken
+          }
+          if (item.1 is defined and item.1.stdout is defined and (item.1.stdout | length > 0))
+          else {}
+        }}
+      loop: "{{ eks_clusters | zip(eks_assumed_creds.results | default([])) | list }}"
+      register: eks_status_check
+      until: eks_status_check.rc == 0 and (eks_status_check.stdout | trim) == 'ACTIVE'
+      retries: "{{ eks_ready_retries }}"
+      delay: "{{ eks_ready_delay }}"
+      changed_when: false
+      when:
+        - tg_action == 'apply'
+        - not (tg_offline | bool) or (tg_floci | bool)
+      tags:
+        - gate_eks
+        - wave3
+
+    # ------------------------------------------------------------------
+    # Wave 3: External EKS Post-Compute Addons and Karpenter
+    # ------------------------------------------------------------------
+    - name: "Wave 3a | Run Terragrunt init -reconfigure for external EKS addons"
+      ansible.builtin.command:
+        argv:
+          - terragrunt
+          - --working-dir
+          - "{{ live_dir }}"
+          - run
+          - --all
+          - --non-interactive
+          - --filter
+          - ./accounts/*/eks-addons
+          - --
+          - init
+          - -reconfigure
+      environment: "{{ tg_env }}"
+      changed_when: false
+      when: tg_action == 'apply'
+      tags:
+        - wave3
+        - addons
+
+    - name: "Wave 3a | Run Terragrunt {{ tg_action }} for external EKS addons"
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'terragrunt',
+              '--working-dir', live_dir,
+              'run', '--all', '--non-interactive',
+              '--filter', './accounts/*/eks-addons',
+              '--'
+            ] + tg_action_args
+          }}
+      environment: "{{ tg_env }}"
+      register: wave3_addons_result
+      changed_when: tg_action == 'apply'
+      tags:
+        - wave3
+        - addons
+
+    - name: "Wave 3b | Run Terragrunt init -reconfigure for Karpenter"
+      ansible.builtin.command:
+        argv:
+          - terragrunt
+          - --working-dir
+          - "{{ live_dir }}"
+          - run
+          - --all
+          - --non-interactive
+          - --filter
+          - ./accounts/*/karpenter
+          - --
+          - init
+          - -reconfigure
+      environment: "{{ tg_env }}"
+      changed_when: false
+      when: tg_action == 'apply'
+      tags:
+        - wave3
+        - karpenter
+
+    - name: "Wave 3b | Run Terragrunt {{ tg_action }} for Karpenter"
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'terragrunt',
+              '--working-dir', live_dir,
+              'run', '--all', '--non-interactive',
+              '--filter', './accounts/*/karpenter',
+              '--'
+            ] + tg_action_args
+          }}
+      environment: "{{ tg_env }}"
+      register: wave3_karpenter_result
+      changed_when: tg_action == 'apply'
+      tags:
+        - wave3
+        - karpenter

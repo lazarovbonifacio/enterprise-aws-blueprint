@@ -1,0 +1,239 @@
+# Documentation / Reference Deployment Workflow (manual dispatch only).
+# Requires AWS OIDC trust configured in the management account and
+# repository variable AWS_MGMT_DEPLOY_ROLE_ARN before live execution.
+name: Deploy - IaC Waves (Reference)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "OpenTofu/Terragrunt action to run across waves"
+        type: choice
+        required: true
+        default: "plan"
+        options:
+          - plan
+          - apply
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-iac-waves
+  cancel-in-progress: false
+
+env:
+  TOFU_VERSION: "1.13.10"
+  TG_VERSION: "1.1.6"
+  AWS_REGION: "us-east-1"
+
+jobs:
+  wave-0-org:
+    name: "Wave 0 - Organizations, OUs, Accounts & SCPs"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_MGMT_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Setup Terragrunt
+        uses: gruntwork-io/terragrunt-action@v2
+        with:
+          tg_version: ${{ env.TG_VERSION }}
+
+      - name: Run Wave 0 (live/org)
+        working-directory: live/org
+        env:
+          TG_ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          if [ "${TG_ACTION}" = "apply" ]; then
+            terragrunt run --all --non-interactive -- apply -auto-approve
+          else
+            terragrunt run --all --non-interactive -- plan
+          fi
+
+  gate-assume-role:
+    name: "Gate 0->1 - Verify Member Account AssumeRole"
+    runs-on: ubuntu-latest
+    needs: wave-0-org
+    if: inputs.action == 'apply'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_MGMT_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Setup Terragrunt
+        uses: gruntwork-io/terragrunt-action@v2
+        with:
+          tg_version: ${{ env.TG_VERSION }}
+
+      - name: Wait for OrganizationAccountAccessRole propagation
+        run: |
+          set -euo pipefail
+          ROLE_NAME="${TG_ASSUME_ROLE_NAME:-OrganizationAccountAccessRole}"
+          for acct in security shared-services network workload-dev workload-prod; do
+            acct_id="$(terragrunt --working-dir "live/org/accounts/${acct}" output -json id | jq -r 'if type=="array" then .[0] else . end')"
+            for attempt in $(seq 1 18); do
+              if aws sts assume-role \
+                --role-arn "arn:aws:iam::${acct_id}:role/${ROLE_NAME}" \
+                --role-session-name "gha-wave-gate-${acct}" \
+                --duration-seconds 900 >/dev/null 2>&1; then
+                echo "AssumeRole ready for ${acct}"
+                break
+              fi
+              if [ "${attempt}" -eq 18 ]; then
+                echo "Timed out waiting for AssumeRole on ${acct}" >&2
+                exit 1
+              fi
+              sleep 10
+            done
+          done
+
+  wave-1-network:
+    name: "Wave 1 - Network (VPCs, TGW, VPN)"
+    runs-on: ubuntu-latest
+    needs: [wave-0-org, gate-assume-role]
+    if: always() && needs.wave-0-org.result == 'success' && (needs.gate-assume-role.result == 'success' || needs.gate-assume-role.result == 'skipped')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_MGMT_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Setup Terragrunt
+        uses: gruntwork-io/terragrunt-action@v2
+        with:
+          tg_version: ${{ env.TG_VERSION }}
+
+      - name: Run Wave 1 (VPCs, Transit Gateway, VPN)
+        working-directory: live
+        env:
+          TG_ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${TG_ACTION}" = "apply" ]; then
+            EXTRA_ARGS=(-auto-approve)
+          fi
+          terragrunt run --all --non-interactive \
+            --filter './accounts/*/vpc' \
+            --filter './accounts/network/transit-gateway' \
+            --filter './accounts/network/vpn' \
+            -- "${TG_ACTION}" "${EXTRA_ARGS[@]}"
+
+  wave-2-eks:
+    name: "Wave 2 - TGW Attachments & EKS Clusters"
+    runs-on: ubuntu-latest
+    needs: wave-1-network
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_MGMT_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Setup Terragrunt
+        uses: gruntwork-io/terragrunt-action@v2
+        with:
+          tg_version: ${{ env.TG_VERSION }}
+
+      - name: Run Wave 2 (TGW Attachments & EKS)
+        working-directory: live
+        env:
+          TG_ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${TG_ACTION}" = "apply" ]; then
+            EXTRA_ARGS=(-auto-approve)
+          fi
+          terragrunt run --all --non-interactive \
+            --filter './accounts/*/tgw-attachment' \
+            --filter './accounts/*/eks' \
+            -- "${TG_ACTION}" "${EXTRA_ARGS[@]}"
+
+  wave-3-addons-karpenter:
+    name: "Wave 3 - External EKS Addons & Karpenter"
+    runs-on: ubuntu-latest
+    needs: wave-2-eks
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_MGMT_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Setup Terragrunt
+        uses: gruntwork-io/terragrunt-action@v2
+        with:
+          tg_version: ${{ env.TG_VERSION }}
+
+      - name: Run Wave 3a (External EKS Addons)
+        working-directory: live
+        env:
+          TG_ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${TG_ACTION}" = "apply" ]; then
+            EXTRA_ARGS=(-auto-approve)
+          fi
+          terragrunt run --all --non-interactive \
+            --filter './accounts/*/eks-addons' \
+            -- "${TG_ACTION}" "${EXTRA_ARGS[@]}"
+
+      - name: Run Wave 3b (Karpenter)
+        working-directory: live
+        env:
+          TG_ACTION: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${TG_ACTION}" = "apply" ]; then
+            EXTRA_ARGS=(-auto-approve)
+          fi
+          terragrunt run --all --non-interactive \
+            --filter './accounts/*/karpenter' \
+            -- "${TG_ACTION}" "${EXTRA_ARGS[@]}"

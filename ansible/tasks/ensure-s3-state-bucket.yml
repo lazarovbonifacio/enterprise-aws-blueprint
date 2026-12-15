@@ -1,0 +1,362 @@
+---
+# Reusable task file: ensure-s3-state-bucket.yml
+# Description: Idempotently create and apply CIS-aligned security controls to one S3 state bucket.
+# Required variables:
+#   - state_bucket_name: Target S3 bucket name
+#   - state_account_name: Blueprint account slug associated with this state bucket
+#   - state_aws_region: Target AWS region
+#   - aws_endpoint_args: List of optional AWS CLI endpoint flags (empty list for AWS, ['--endpoint-url', url] for Floci)
+#   - state_kms_key_id: Optional KMS key ID/ARN (empty string uses AES256)
+#   - state_noncurrent_retention_days: Retention days for noncurrent state versions
+#   - state_enforce_ownership_controls: Boolean controlling BucketOwnerEnforced configuration
+#   - state_enforce_lifecycle: Boolean controlling lifecycle policy configuration
+#   - state_bucket_tags: Dict of base tags applied to the bucket
+
+- name: "Check whether S3 bucket {{ state_bucket_name }} already exists"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'head-bucket', '--bucket', state_bucket_name, '--region', state_aws_region] + aws_endpoint_args }}"
+  register: s3_head_bucket
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  tags:
+    - create
+
+- name: "Create S3 remote state bucket {{ state_bucket_name }} (us-east-1)"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'create-bucket', '--bucket', state_bucket_name, '--region', state_aws_region] + aws_endpoint_args }}"
+  when:
+    - s3_head_bucket.rc != 0
+    - state_aws_region == 'us-east-1'
+  changed_when: true
+  tags:
+    - create
+
+- name: "Create S3 remote state bucket {{ state_bucket_name }} ({{ state_aws_region }})"
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'aws', 's3api', 'create-bucket',
+          '--bucket', state_bucket_name,
+          '--region', state_aws_region,
+          '--create-bucket-configuration', 'LocationConstraint=' + state_aws_region
+        ] + aws_endpoint_args
+      }}
+  when:
+    - s3_head_bucket.rc != 0
+    - state_aws_region != 'us-east-1'
+  changed_when: true
+  tags:
+    - create
+
+- name: "Check Public Access Block on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'get-public-access-block', '--bucket', state_bucket_name, '--region', state_aws_region, '--output', 'json'] + aws_endpoint_args }}"
+  register: s3_pab_current
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  tags:
+    - security
+    - public_access_block
+
+- name: "Enforce Public Access Block on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'aws', 's3api', 'put-public-access-block',
+          '--bucket', state_bucket_name,
+          '--region', state_aws_region,
+          '--public-access-block-configuration',
+          'BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'
+        ] + aws_endpoint_args
+      }}
+  vars:
+    s3_pab_desired:
+      BlockPublicAcls: true
+      IgnorePublicAcls: true
+      BlockPublicPolicy: true
+      RestrictPublicBuckets: true
+    s3_pab_actual: >-
+      {{
+        (s3_pab_current.stdout | from_json).PublicAccessBlockConfiguration
+        if (s3_pab_current.rc == 0 and (s3_pab_current.stdout | length > 0))
+        else {}
+      }}
+  when: s3_pab_actual != s3_pab_desired
+  changed_when: true
+  tags:
+    - security
+    - public_access_block
+
+- name: "Check versioning status on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'get-bucket-versioning', '--bucket', state_bucket_name, '--region', state_aws_region, '--output', 'json'] + aws_endpoint_args }}"
+  register: s3_versioning_current
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  tags:
+    - versioning
+
+- name: "Enable versioning on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'aws', 's3api', 'put-bucket-versioning',
+          '--bucket', state_bucket_name,
+          '--region', state_aws_region,
+          '--versioning-configuration', 'Status=Enabled'
+        ] + aws_endpoint_args
+      }}
+  vars:
+    s3_versioning_status: >-
+      {{
+        (s3_versioning_current.stdout | from_json).Status | default('')
+        if (s3_versioning_current.rc == 0 and (s3_versioning_current.stdout | length > 0))
+        else ''
+      }}
+  when: s3_versioning_status != 'Enabled'
+  changed_when: true
+  tags:
+    - versioning
+
+- name: "Check server-side encryption on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'get-bucket-encryption', '--bucket', state_bucket_name, '--region', state_aws_region, '--output', 'json'] + aws_endpoint_args }}"
+  register: s3_encryption_current
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  tags:
+    - security
+    - encryption
+
+- name: "Configure server-side encryption on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'aws', 's3api', 'put-bucket-encryption',
+          '--bucket', state_bucket_name,
+          '--region', state_aws_region,
+          '--server-side-encryption-configuration', (s3_encryption_config | to_json)
+        ] + aws_endpoint_args
+      }}
+  vars:
+    s3_desired_sse_algorithm: "{{ 'aws:kms' if (state_kms_key_id | length > 0) else 'AES256' }}"
+    s3_encryption_config:
+      Rules:
+        - ApplyServerSideEncryptionByDefault: >-
+            {{
+              {'SSEAlgorithm': 'aws:kms', 'KMSMasterKeyID': state_kms_key_id}
+              if (state_kms_key_id | length > 0)
+              else {'SSEAlgorithm': 'AES256'}
+            }}
+          BucketKeyEnabled: "{{ state_kms_key_id | length > 0 }}"
+    s3_current_rules: >-
+      {{
+        (s3_encryption_current.stdout | from_json).ServerSideEncryptionConfiguration.Rules | default([])
+        if (s3_encryption_current.rc == 0 and (s3_encryption_current.stdout | length > 0))
+        else []
+      }}
+    s3_current_sse_algorithm: >-
+      {{
+        s3_current_rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm | default('')
+        if (s3_current_rules | length > 0)
+        else ''
+      }}
+    s3_current_kms_key: >-
+      {{
+        s3_current_rules[0].ApplyServerSideEncryptionByDefault.KMSMasterKeyID | default('')
+        if (s3_current_rules | length > 0)
+        else ''
+      }}
+  when: >-
+    s3_current_sse_algorithm != s3_desired_sse_algorithm
+    or ((state_kms_key_id | length > 0) and (s3_current_kms_key != state_kms_key_id))
+  changed_when: true
+  tags:
+    - security
+    - encryption
+
+- name: "Check bucket policy on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'get-bucket-policy', '--bucket', state_bucket_name, '--region', state_aws_region, '--output', 'json'] + aws_endpoint_args }}"
+  register: s3_policy_current
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  tags:
+    - security
+    - policy
+
+- name: "Enforce TLS-only bucket policy on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'aws', 's3api', 'put-bucket-policy',
+          '--bucket', state_bucket_name,
+          '--region', state_aws_region,
+          '--policy', (s3_tls_policy_desired | to_json)
+        ] + aws_endpoint_args
+      }}
+  vars:
+    s3_tls_policy_desired:
+      Version: "2012-10-17"
+      Statement:
+        - Sid: "DenyInsecureTransport"
+          Effect: "Deny"
+          Principal: "*"
+          Action: "s3:*"
+          Resource:
+            - "arn:aws:s3:::{{ state_bucket_name }}"
+            - "arn:aws:s3:::{{ state_bucket_name }}/*"
+          Condition:
+            Bool:
+              aws:SecureTransport: "false"
+    s3_policy_actual: >-
+      {{
+        ((s3_policy_current.stdout | from_json).Policy | from_json)
+        if (s3_policy_current.rc == 0 and (s3_policy_current.stdout | length > 0))
+        else {}
+      }}
+  when: s3_policy_actual != s3_tls_policy_desired
+  changed_when: true
+  tags:
+    - security
+    - policy
+
+- name: "Check bucket ownership controls on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'get-bucket-ownership-controls', '--bucket', state_bucket_name, '--region', state_aws_region, '--output', 'json'] + aws_endpoint_args }}"
+  register: s3_ownership_current
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  when: state_enforce_ownership_controls | bool
+  tags:
+    - security
+    - ownership
+
+- name: "Enforce BucketOwnerEnforced ownership controls on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'aws', 's3api', 'put-bucket-ownership-controls',
+          '--bucket', state_bucket_name,
+          '--region', state_aws_region,
+          '--ownership-controls', 'Rules=[{ObjectOwnership=BucketOwnerEnforced}]'
+        ] + aws_endpoint_args
+      }}
+  vars:
+    s3_ownership_rules: >-
+      {{
+        (s3_ownership_current.stdout | from_json).OwnershipControls.Rules | default([])
+        if (s3_ownership_current.rc | default(1) == 0 and (s3_ownership_current.stdout | default('') | length > 0))
+        else []
+      }}
+    s3_ownership_actual: >-
+      {{
+        s3_ownership_rules[0].ObjectOwnership | default('')
+        if (s3_ownership_rules | length > 0)
+        else ''
+      }}
+  when:
+    - state_enforce_ownership_controls | bool
+    - s3_ownership_actual != 'BucketOwnerEnforced'
+  changed_when: true
+  tags:
+    - security
+    - ownership
+
+- name: "Check lifecycle configuration on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'get-bucket-lifecycle-configuration', '--bucket', state_bucket_name, '--region', state_aws_region, '--output', 'json'] + aws_endpoint_args }}"
+  register: s3_lifecycle_current
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  when: state_enforce_lifecycle | bool
+  tags:
+    - lifecycle
+
+- name: "Configure noncurrent version lifecycle retention on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'aws', 's3api', 'put-bucket-lifecycle-configuration',
+          '--bucket', state_bucket_name,
+          '--region', state_aws_region,
+          '--lifecycle-configuration', (s3_lifecycle_desired | to_json)
+        ] + aws_endpoint_args
+      }}
+  vars:
+    s3_lifecycle_desired:
+      Rules:
+        - ID: "expire-noncurrent-state-versions"
+          Status: "Enabled"
+          Filter:
+            Prefix: ""
+          NoncurrentVersionExpiration:
+            NoncurrentDays: "{{ state_noncurrent_retention_days | int }}"
+          AbortIncompleteMultipartUpload:
+            DaysAfterInitiation: 7
+    s3_lifecycle_actual_rules: >-
+      {{
+        (s3_lifecycle_current.stdout | from_json).Rules | default([])
+        if (s3_lifecycle_current.rc | default(1) == 0 and (s3_lifecycle_current.stdout | default('') | length > 0))
+        else []
+      }}
+  when:
+    - state_enforce_lifecycle | bool
+    - s3_lifecycle_actual_rules != s3_lifecycle_desired.Rules
+  changed_when: true
+  tags:
+    - lifecycle
+
+- name: "Check tags on {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: "{{ ['aws', 's3api', 'get-bucket-tagging', '--bucket', state_bucket_name, '--region', state_aws_region, '--output', 'json'] + aws_endpoint_args }}"
+  register: s3_tags_current
+  failed_when: false
+  changed_when: false
+  check_mode: false
+  tags:
+    - tags
+
+- name: "Apply standard tags to {{ state_bucket_name }}"
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'aws', 's3api', 'put-bucket-tagging',
+          '--bucket', state_bucket_name,
+          '--region', state_aws_region,
+          '--tagging', ({'TagSet': s3_tags_desired_list} | to_json)
+        ] + aws_endpoint_args
+      }}
+  vars:
+    s3_tags_merged: "{{ state_bucket_tags | combine({'Account': state_account_name}) }}"
+    s3_tags_desired_list: >-
+      {%- set tag_list = [] -%}
+      {%- for k, v in (s3_tags_merged | dictsort) -%}
+      {%- set _ = tag_list.append({'Key': k, 'Value': v}) -%}
+      {%- endfor -%}
+      {{ tag_list }}
+    s3_tags_actual_list: >-
+      {{
+        ((s3_tags_current.stdout | from_json).TagSet | default([]) | sort(attribute='Key'))
+        if (s3_tags_current.rc == 0 and (s3_tags_current.stdout | length > 0))
+        else []
+      }}
+  when: s3_tags_actual_list != s3_tags_desired_list
+  changed_when: true
+  tags:
+    - tags

@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.1",
+  "project": "enterprise-aws-blueprint",
+  "tier": 2,
+  "pack": "infra",
+  "change_model": "normal",
+  "current_phase": "build",
+  "specialist_pack": [
+    "security",
+    "observability",
+    "code-quality"
+  ],
+  "gates": {
+    "discovery": {
+      "status": "passed",
+      "approved_by": "user",
+      "at": "2026-12-12T00:27:38Z",
+      "commit": null
+    },
+    "architecture": {
+      "status": "passed",
+      "approved_by": "user",
+      "at": "2026-12-12T00:27:38Z",
+      "commit": null
+    },
+    "plan_review": {
+      "status": "passed",
+      "approved_by": "user",
+      "at": "2026-12-12T00:27:38Z",
+      "commit": null
+    },
+    "build": {
+      "status": "pending"
+    },
+    "launch": {
+      "status": "pending"
+    }
+  }
+}
