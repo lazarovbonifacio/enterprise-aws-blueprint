@@ -38,6 +38,5 @@ inputs = {
   private_subnet_tags = local.is_workload ? {
     "kubernetes.io/role/internal-elb"             = "1"
     "kubernetes.io/cluster/${local.cluster_name}" = "shared"
-    "karpenter.sh/discovery"                      = local.cluster_name
   } : {}
 }

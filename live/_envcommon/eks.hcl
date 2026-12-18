@@ -60,26 +60,14 @@ inputs = {
     }
   }
 
-  node_security_group_tags = {
-    "karpenter.sh/discovery" = local.cluster_name
-  }
-
   eks_managed_node_groups = {
-    system = {
+    default = {
       ami_type                       = "AL2023_x86_64_STANDARD"
       use_latest_ami_release_version = !local.floci
       instance_types                 = ["t3.medium", "t3a.medium"]
       min_size                       = 2
       max_size                       = 4
       desired_size                   = 2
-
-      taints = {
-        critical_addons = {
-          key    = "CriticalAddonsOnly"
-          value  = "true"
-          effect = "NO_SCHEDULE"
-        }
-      }
 
       metadata_options = {
         http_endpoint               = "enabled"

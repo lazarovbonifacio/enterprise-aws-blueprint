@@ -187,8 +187,8 @@ jobs:
             --filter './accounts/*/eks' \
             -- "${TG_ACTION}" "${EXTRA_ARGS[@]}"
 
-  wave-3-addons-karpenter:
-    name: "Wave 3 - External EKS Addons & Karpenter"
+  wave-3-eks-addons:
+    name: "Wave 3 - External EKS Addons"
     runs-on: ubuntu-latest
     needs: wave-2-eks
     steps:
@@ -210,7 +210,7 @@ jobs:
         with:
           tg_version: ${{ env.TG_VERSION }}
 
-      - name: Run Wave 3a (External EKS Addons)
+      - name: Run Wave 3 (External EKS Addons)
         working-directory: live
         env:
           TG_ACTION: ${{ inputs.action }}
@@ -222,18 +222,4 @@ jobs:
           fi
           terragrunt run --all --non-interactive \
             --filter './accounts/*/eks-addons' \
-            -- "${TG_ACTION}" "${EXTRA_ARGS[@]}"
-
-      - name: Run Wave 3b (Karpenter)
-        working-directory: live
-        env:
-          TG_ACTION: ${{ inputs.action }}
-        run: |
-          set -euo pipefail
-          EXTRA_ARGS=()
-          if [ "${TG_ACTION}" = "apply" ]; then
-            EXTRA_ARGS=(-auto-approve)
-          fi
-          terragrunt run --all --non-interactive \
-            --filter './accounts/*/karpenter' \
             -- "${TG_ACTION}" "${EXTRA_ARGS[@]}"

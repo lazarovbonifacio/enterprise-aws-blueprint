@@ -4,19 +4,16 @@
 
 ### Challenge
 
-Monolithic AWS accounts, uncontrolled EC2 compute expenditure, and slow cluster autoscaling during sudden traffic spikes.
+Monolithic AWS accounts, fragmented network connectivity, and manual multi-account provisioning across environments.
 
 ### Architecture
 
-Multi-account topology via AWS Organizations and modular Terraform/Terragrunt DRY patterns, Amazon EKS with Karpenter JIT node provisioning, KEDA event-driven scaling, and Prometheus telemetry.
-
-### Impact
-
-Reduced simulated idle compute capacity by up to 40% with sub-minute autoscaling response.
+Multi-account topology via AWS Organizations and modular OpenTofu/Terragrunt DRY patterns, hub-and-spoke Transit Gateway + VPN networking, and Amazon EKS clusters with Managed Node Groups and native EKS addons.
 
 ## Tasks
 
 - [x] deploy a transit gateway and a VPN (mock)
+- [x] scope repository strictly to AWS infrastructure + Amazon EKS (Kubernetes platform moved out of scope)
 
 ## Commands
 

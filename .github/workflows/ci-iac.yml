@@ -40,7 +40,6 @@ jobs:
         with:
           scan-type: config
           scan-ref: .
-          skip-files: platform/policies/test-resources.yaml
           skip-dirs: "**/.terragrunt-cache"
           exit-code: "1"
           severity: HIGH,CRITICAL

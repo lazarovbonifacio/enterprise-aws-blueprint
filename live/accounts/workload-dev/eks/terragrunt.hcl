@@ -9,7 +9,7 @@ include "envcommon" {
 
 inputs = {
   eks_managed_node_groups = {
-    system = {
+    default = {
       max_size = 3
     }
   }

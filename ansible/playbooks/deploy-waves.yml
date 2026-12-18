@@ -1,7 +1,7 @@
 ---
 # Wave-based Terragrunt orchestration playbook for enterprise-aws-blueprint.
 # Resolves cross-account AssumeRole cold-start desynchronization and EKS
-# cluster readiness before post-compute addons and Karpenter deployment.
+# cluster readiness before post-compute EKS addons deployment.
 #
 # Usage examples:
 #   # Full local Floci apply (with local state)
@@ -235,7 +235,7 @@
         - network
 
     # ------------------------------------------------------------------
-    # Wave 2: TGW Attachments and EKS Control Planes + System Nodes
+    # Wave 2: TGW Attachments and EKS Control Planes + Managed Nodes
     # ------------------------------------------------------------------
     - name: "Wave 2 | Run Terragrunt init -reconfigure for TGW attachments and EKS clusters"
       ansible.builtin.command:
@@ -348,9 +348,9 @@
         - wave3
 
     # ------------------------------------------------------------------
-    # Wave 3: External EKS Post-Compute Addons and Karpenter
+    # Wave 3: External EKS Post-Compute Addons
     # ------------------------------------------------------------------
-    - name: "Wave 3a | Run Terragrunt init -reconfigure for external EKS addons"
+    - name: "Wave 3 | Run Terragrunt init -reconfigure for external EKS addons"
       ansible.builtin.command:
         argv:
           - terragrunt
@@ -371,7 +371,7 @@
         - wave3
         - addons
 
-    - name: "Wave 3a | Run Terragrunt {{ tg_action }} for external EKS addons"
+    - name: "Wave 3 | Run Terragrunt {{ tg_action }} for external EKS addons"
       ansible.builtin.command:
         argv: >-
           {{
@@ -389,43 +389,3 @@
       tags:
         - wave3
         - addons
-
-    - name: "Wave 3b | Run Terragrunt init -reconfigure for Karpenter"
-      ansible.builtin.command:
-        argv:
-          - terragrunt
-          - --working-dir
-          - "{{ live_dir }}"
-          - run
-          - --all
-          - --non-interactive
-          - --filter
-          - ./accounts/*/karpenter
-          - --
-          - init
-          - -reconfigure
-      environment: "{{ tg_env }}"
-      changed_when: false
-      when: tg_action == 'apply'
-      tags:
-        - wave3
-        - karpenter
-
-    - name: "Wave 3b | Run Terragrunt {{ tg_action }} for Karpenter"
-      ansible.builtin.command:
-        argv: >-
-          {{
-            [
-              'terragrunt',
-              '--working-dir', live_dir,
-              'run', '--all', '--non-interactive',
-              '--filter', './accounts/*/karpenter',
-              '--'
-            ] + tg_action_args
-          }}
-      environment: "{{ tg_env }}"
-      register: wave3_karpenter_result
-      changed_when: tg_action == 'apply'
-      tags:
-        - wave3
-        - karpenter
